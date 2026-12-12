@@ -1,54 +1,93 @@
-"""Bounded store in front of the counters.
+"""Bounded ledger (临时台账) in front of the counted index.
 
-The store keeps per-key counters and returns them on the next read of the same
-value.  Fresh counts are not kept apart from the ones already sitting there.
+The store is keyed by the full ``(family, value)`` pair, so two categories
+that happen to share a spelling never overwrite each other.  It is an LRU
+shelf with a hard cap of :data:`DEFAULT_CAPACITY` (32):
+
+* ``capacity=0`` switches the ledger off entirely (every read misses and
+  nothing is stored);
+* ``capacity=1`` keeps only the most recently used key;
+* storing past the cap evicts the least recently used entry.
+
+Cached counters are defensive copies: callers may mutate the lists they get
+without poisoning the shelf, and the shelf always agrees with the index
+while the index is unchanged (a new ingest clears the shelf).
 """
 
 from __future__ import annotations
 
-import json
+from collections import OrderedDict
 
+from .index import encode_stats
 from .ingest import bump
 
 DEFAULT_CAPACITY = 32
-HEADER = b"XCRBP1"
+HEADER = b'RLC1'
 
 
 class Cache:
-    """Value-keyed store of per-key counters."""
+    """Front store of per-``(kind, value)`` counters with LRU eviction."""
 
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
-        self._capacity = capacity
-        self._items = {}
+        self._capacity = max(0, int(capacity))
+        self._items = OrderedDict()
+
+    @property
+    def capacity(self):
+        return self._capacity
 
     def lookup(self, kind, value, meter=None):
-        bump(meter, "query_ops")
-        item = self._items.get(value)
-        if item is None:
-            bump(meter, "cache_misses")
+        """Return a copied stat for ``(kind, value)`` or ``None`` on miss."""
+        if self._capacity == 0:
+            bump(meter, 'cache_misses')
             return None
-        bump(meter, "cache_hits")
-        return item[1]
+        key = (kind, value)
+        slot = self._items.get(key)
+        if slot is None:
+            bump(meter, 'cache_misses')
+            return None
+        self._items.move_to_end(key)
+        bump(meter, 'cache_hits')
+        return {'n': int(slot['n']), 'top': list(slot['top'])}
 
     def store(self, kind, value, stat, meter=None):
-        self._items[value] = (kind, stat)
+        """Store ``stat`` under ``(kind, value)``, evicting past the cap."""
+        if self._capacity == 0:
+            return
+        key = (kind, value)
+        if key in self._items:
+            self._items.move_to_end(key)
+        self._items[key] = {
+            'kind': kind,
+            'n': int(stat['n']),
+            'top': list(stat['top']),
+        }
+        while len(self._items) > self._capacity:
+            oldest = next(iter(self._items))
+            del self._items[oldest]
 
     def peek(self, kind, value):
-        item = self._items.get(value)
-        if item is None:
+        """Read without touching LRU order or metrics."""
+        slot = self._items.get((kind, value))
+        if slot is None:
             return None
-        return item[1]
+        return {'kind': slot['kind'], 'n': int(slot['n']),
+                'top': list(slot['top'])}
 
     def clear(self):
         self._items.clear()
 
+    def __len__(self):
+        return len(self._items)
+
     def entries(self):
-        rows = []
-        for value, (kind, stat) in self._items.items():
-            rows.append((kind, value, int(stat["n"]), list(stat["top"])))
-        return rows
+        """Live entries as ``(kind, value, n, top)`` in LRU order."""
+        return [(slot['kind'], key[1], int(slot['n']), list(slot['top']))
+                for key, slot in self._items.items()]
 
     def dump(self, meter=None):
-        rows = [[kind, value, n, list(top)] for kind, value, n, top in self.entries()]
-        return HEADER + json.dumps(rows, ensure_ascii=False).encode("utf-8")
+        """Order-independent compact encoding of the ledger page."""
+        stats = {(kind, value): [n, list(top)]
+                 for kind, value, n, top in self.entries()}
+        return encode_stats(stats, HEADER)
